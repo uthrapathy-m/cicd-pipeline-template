@@ -1,0 +1,220 @@
+name: Deploy to Production
+
+on:
+  workflow_run:
+    workflows: ["CI Pipeline"]
+    types: [completed]
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Version to deploy'
+        required: false
+        default: 'latest'
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  AWS_REGION: us-east-1
+
+permissions:
+  id-token: write
+  contents: read
+  deployments: write
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Validate deployment readiness
+        id: check
+        run: |
+          # Check if CI pipeline succeeded
+          if [ "${{ github.event.workflow_run.conclusion }}" == "failure" ] && [ "${{ github.event_name }}" != "workflow_dispatch" ]; then
+            echo "❌ CI Pipeline failed. Aborting deployment."
+            echo "proceed=false" >> $GITHUB_OUTPUT
+            exit 1
+          fi
+          echo "✅ Deployment conditions met"
+          echo "proceed=true" >> $GITHUB_OUTPUT
+
+  deploy:
+    needs: validate
+    if: needs.validate.outputs.proceed == 'true'
+    runs-on: ubuntu-latest
+    environment:
+      name: production
+      url: https://api.example.com/health
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          role-session-name: github-actions-deploy
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Get deployment version
+        id: version
+        run: |
+          VERSION="${{ github.event.inputs.version }}"
+          if [ -z "$VERSION" ] || [ "$VERSION" == "latest" ]; then
+            VERSION="${{ github.run_number }}-$(git rev-parse --short HEAD)"
+          fi
+          echo "version=${VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Get ECR login token
+        id: ecr-login
+        run: |
+          aws ecr get-login-password --region ${{ env.AWS_REGION }} | \
+          docker login --username AWS --password-stdin ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+
+      - name: Create deployment
+        id: deployment
+        run: |
+          DEPLOYMENT_ID=$(curl -s -X POST \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            https://api.github.com/repos/${{ github.repository }}/deployments \
+            -d "{\"ref\":\"${{ github.sha }}\",\"environment\":\"production\",\"auto_merge\":false,\"description\":\"Production deployment\"}" \
+            | jq -r '.id')
+          echo "deployment-id=${DEPLOYMENT_ID}" >> $GITHUB_OUTPUT
+
+      - name: Deploy to ECS
+        id: deploy
+        run: |
+          bash jenkins/scripts/deploy.sh \
+            --environment production \
+            --image-tag ${{ steps.version.outputs.version }} \
+            --app-name ${{ github.event.repository.name }} \
+            --cluster production-cluster \
+            --service my-app-service
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Wait for ECS service to stabilize
+        run: |
+          aws ecs wait services-stable \
+            --cluster production-cluster \
+            --services my-app-service \
+            --region ${{ env.AWS_REGION }}
+        timeout-minutes: 10
+
+      - name: Run smoke tests
+        run: |
+          bash jenkins/scripts/health-check.sh \
+            --environment production \
+            --app-name ${{ github.event.repository.name }} \
+            --max-retries 30 \
+            --retry-interval 10
+
+      - name: Update deployment status - Success
+        if: success()
+        run: |
+          curl -s -X POST \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            https://api.github.com/repos/${{ github.repository }}/deployments/${{ steps.deployment.outputs.deployment-id }}/statuses \
+            -d "{\"state\":\"success\",\"environment_url\":\"https://api.example.com\",\"description\":\"Deployment successful\"}"
+
+      - name: Update deployment status - Failure
+        if: failure()
+        run: |
+          curl -s -X POST \
+            -H "Authorization: token ${{ secrets.GITHUB_TOKEN }}" \
+            -H "Accept: application/vnd.github.v3+json" \
+            https://api.github.com/repos/${{ github.repository }}/deployments/${{ steps.deployment.outputs.deployment-id }}/statuses \
+            -d "{\"state\":\"failure\",\"description\":\"Deployment failed\"}"
+
+  rollback:
+    if: failure()
+    needs: deploy
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      id-token: write
+      contents: read
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Configure AWS credentials
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: ${{ secrets.AWS_ROLE_TO_ASSUME }}
+          aws-region: ${{ env.AWS_REGION }}
+
+      - name: Get previous stable version
+        id: previous
+        run: |
+          PREVIOUS_VERSION=$(aws ecs describe-services \
+            --cluster production-cluster \
+            --services my-app-service \
+            --region ${{ env.AWS_REGION }} \
+            --query 'services[0].taskDefinition' \
+            --output text | awk -F: '{print $NF}')
+          echo "version=${PREVIOUS_VERSION}" >> $GITHUB_OUTPUT
+
+      - name: Rollback to previous version
+        run: |
+          bash jenkins/scripts/deploy.sh \
+            --environment production \
+            --image-tag ${{ steps.previous.outputs.version }} \
+            --app-name ${{ github.event.repository.name }} \
+            --rollback
+        env:
+          AWS_ACCOUNT_ID: ${{ secrets.AWS_ACCOUNT_ID }}
+
+      - name: Verify rollback
+        run: |
+          aws ecs wait services-stable \
+            --cluster production-cluster \
+            --services my-app-service \
+            --region ${{ env.AWS_REGION }}
+
+      - name: Send alert notification
+        run: |
+          curl -X POST ${{ secrets.SLACK_WEBHOOK }} \
+            -H 'Content-Type: application/json' \
+            -d '{"text":"🚨 Production deployment failed and was rolled back. Please investigate.","attachments":[{"color":"ff0000","title":"Deployment Rollback","text":"Version: ${{ steps.previous.outputs.version }}\nRepository: ${{ github.repository }}"}]}'
+
+  notify:
+    if: always()
+    needs: [deploy]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Notify deployment completion
+        if: ${{ secrets.SLACK_WEBHOOK }}
+        run: |
+          STATUS="${{ needs.deploy.result }}"
+          if [ "$STATUS" == "success" ]; then
+            EMOJI="✅"
+            COLOR="36a64f"
+            TEXT="Production deployment successful"
+          else
+            EMOJI="❌"
+            COLOR="ff0000"
+            TEXT="Production deployment failed"
+          fi
+
+          curl -X POST ${{ secrets.SLACK_WEBHOOK }} \
+            -H 'Content-Type: application/json' \
+            -d "{
+              \"text\":\"${EMOJI} ${TEXT}\",
+              \"attachments\":[{
+                \"color\":\"${COLOR}\",
+                \"fields\":[
+                  {\"title\":\"Repository\",\"value\":\"${{ github.repository }}\",\"short\":true},
+                  {\"title\":\"Branch\",\"value\":\"${{ github.ref }}\",\"short\":true},
+                  {\"title\":\"Commit\",\"value\":\"${{ github.sha }}\",\"short\":true},
+                  {\"title\":\"Status\",\"value\":\"${STATUS}\",\"short\":true}
+                ]
+              }]
+            }"

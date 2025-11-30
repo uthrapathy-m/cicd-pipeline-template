@@ -1,0 +1,77 @@
+# Trivy Scanner Configuration
+# Comprehensive vulnerability scanning for containers and dependencies
+
+# Global settings
+version: 2
+
+# Severity settings
+severity:
+  - CRITICAL
+  - HIGH
+  - MEDIUM
+
+# Exit code settings
+exit_code: 0  # 0 to continue pipeline, 1 to fail
+
+# Report settings
+format: json
+output: ./trivy-report.json
+template: '@/contrib/html.tpl'
+
+# Scan settings
+scan:
+  type: image
+  scanners:
+    - vuln
+    - config
+    - secret
+  skip-db-update: false
+
+# Vulnerability database settings
+db:
+  repository: ghcr.io/aquasecurity/trivy-db:2
+
+# Detection of secrets in code
+secret:
+  skip-update: false
+
+# Configuration audit
+config:
+  exit-code: 0
+
+# Filtering
+ignore:
+  unsupported: false
+  expired: false
+  unfixed: false
+
+# Cache settings
+cache:
+  dir: /root/.cache/trivy
+
+# Timeout
+timeout: 5m0s
+
+# Offline mode (set to true if using air-gap environment)
+offline-scan: false
+
+# Registry authentication (use environment variables for credentials)
+registry:
+  insecure: false
+  username: ""  # Set via environment or CLI
+  password: ""  # Set via environment or CLI
+
+# Image scanning specific
+image:
+  source: ""  # Leave empty to use image-ref from CLI
+
+# SBOM (Software Bill of Materials) generation
+sbom:
+  enabled: true
+  format: cyclonedx
+
+# Custom policy for scanning
+policy:
+  # Define custom policies here if using OPA/Rego
+  paths: []
+  namespaces: []
